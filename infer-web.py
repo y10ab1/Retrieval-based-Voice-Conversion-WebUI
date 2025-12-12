@@ -806,6 +806,60 @@ def change_f0_method(f0method8):
     return {"visible": visible, "__type__": "update"}
 
 
+def remix_audio(vocal_path, instrument_path, vocal_file, instrument_file, output_path, vocal_volume, instrument_volume):
+    try:
+        # 優先使用上傳的文件，如果沒有則使用路徑
+        # Gradio 上傳的文件可能是 TemporaryFileWrapper 或字串路徑
+        if vocal_file:
+            actual_vocal_path = vocal_file.name if hasattr(vocal_file, 'name') else vocal_file
+        else:
+            actual_vocal_path = vocal_path
+            
+        if instrument_file:
+            actual_instrument_path = instrument_file.name if hasattr(instrument_file, 'name') else instrument_file
+        else:
+            actual_instrument_path = instrument_path
+        
+        if not actual_vocal_path or not actual_instrument_path:
+            return "請提供人聲和伴奏文件（路徑或上傳文件）", None
+        
+        if not output_path:
+            return "請填寫輸出文件路徑", None
+        
+        if not os.path.exists(actual_vocal_path):
+            return f"人聲文件不存在: {actual_vocal_path}", None
+        
+        if not os.path.exists(actual_instrument_path):
+            return f"伴奏文件不存在: {actual_instrument_path}", None
+        
+        # 根據輸出文件擴展名決定編碼器
+        ext = os.path.splitext(output_path)[1].lower()
+        if ext == ".mp3":
+            codec = "-c:a libmp3lame -b:a 320k"
+        elif ext == ".flac":
+            codec = "-c:a flac"
+        elif ext == ".wav":
+            codec = "-c:a pcm_s16le"
+        else:
+            codec = "-c:a pcm_s16le"
+            if not output_path.endswith(".wav"):
+                output_path += ".wav"
+        
+        # 構建 ffmpeg 命令
+        cmd = f'ffmpeg -y -i "{actual_vocal_path}" -i "{actual_instrument_path}" -filter_complex "[0:a]volume={vocal_volume}[v];[1:a]volume={instrument_volume}[i];[v][i]amix=inputs=2:duration=longest:dropout_transition=0" {codec} "{output_path}"'
+        
+        logger.info(f"執行混音命令: {cmd}")
+        p = Popen(cmd, shell=True)
+        p.wait()
+        
+        if p.returncode == 0 and os.path.exists(output_path):
+            return f"混音成功！輸出文件: {output_path}", output_path
+        else:
+            return "混音失敗，請檢查 ffmpeg 是否已安裝以及輸入文件是否正確", None
+    except Exception as e:
+        return f"錯誤: {str(e)}", None
+
+
 with gr.Blocks(title="RVC WebUI") as app:
     gr.Markdown("## RVC WebUI")
     gr.Markdown(
@@ -1593,6 +1647,65 @@ with gr.Blocks(title="RVC WebUI") as app:
                 butOnnx = gr.Button(i18n("导出Onnx模型"), variant="primary")
             butOnnx.click(
                 export_onnx, [ckpt_dir, onnx_dir], infoOnnx, api_name="export_onnx"
+            )
+
+        with gr.TabItem(i18n("人声伴奏混音")):
+            gr.Markdown(
+                value=i18n("将处理后的人声和伴奏混合成最终音频文件。可以输入文件路径或直接上传文件，优先使用上传的文件。")
+            )
+            with gr.Row():
+                with gr.Column():
+                    vocal_input = gr.Textbox(
+                        label=i18n("人声文件路径"),
+                        placeholder="opt/vocal_xxx.wav",
+                        interactive=True,
+                    )
+                    vocal_file_input = gr.File(
+                        label=i18n("或上传人声文件"),
+                        file_types=["audio"],
+                    )
+                    instrument_input = gr.Textbox(
+                        label=i18n("伴奏文件路径"),
+                        placeholder="opt/instrument_xxx.wav",
+                        interactive=True,
+                    )
+                    instrument_file_input = gr.File(
+                        label=i18n("或上传伴奏文件"),
+                        file_types=["audio"],
+                    )
+                    remix_output = gr.Textbox(
+                        label=i18n("输出文件路径"),
+                        placeholder="output.wav / output.mp3 / output.flac",
+                        value="output.wav",
+                        interactive=True,
+                    )
+                with gr.Column():
+                    vocal_volume_slider = gr.Slider(
+                        minimum=0,
+                        maximum=3,
+                        step=0.1,
+                        label=i18n("人声音量"),
+                        value=1.5,
+                        interactive=True,
+                    )
+                    instrument_volume_slider = gr.Slider(
+                        minimum=0,
+                        maximum=3,
+                        step=0.1,
+                        label=i18n("伴奏音量"),
+                        value=1.0,
+                        interactive=True,
+                    )
+            with gr.Row():
+                butRemix = gr.Button(i18n("混音"), variant="primary")
+            with gr.Row():
+                infoRemix = gr.Textbox(label=i18n("输出信息"), value="")
+                outputRemix = gr.Audio(label=i18n("输出音频(右下角三个点,点了可以下载)"))
+            butRemix.click(
+                remix_audio,
+                [vocal_input, instrument_input, vocal_file_input, instrument_file_input, remix_output, vocal_volume_slider, instrument_volume_slider],
+                [infoRemix, outputRemix],
+                api_name="remix_audio"
             )
 
         tab_faq = i18n("常见问题解答")

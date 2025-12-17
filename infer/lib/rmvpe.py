@@ -541,7 +541,12 @@ class RMVPE:
 
             def get_default_model():
                 model = E2E(4, 1, (2, 2))
-                ckpt = torch.load(model_path, map_location="cpu")
+                # PyTorch 2.6+ 需要明確設置 weights_only=False
+                try:
+                    ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
+                except TypeError:
+                    # 舊版 PyTorch 不支援 weights_only 參數
+                    ckpt = torch.load(model_path, map_location="cpu")
                 model.load_state_dict(ckpt)
                 model.eval()
                 if is_half:

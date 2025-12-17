@@ -16,6 +16,7 @@ config = Config()
 
 def uvr(model_name, inp_root, save_root_vocal, paths, save_root_ins, agg, format0):
     infos = []
+    pre_fun = None
     try:
         inp_root = inp_root.strip(" ").strip('"').strip("\n").strip('"').strip(" ")
         save_root_vocal = (
@@ -72,7 +73,11 @@ def uvr(model_name, inp_root, save_root_vocal, paths, save_root_ins, agg, format
             try:
                 if done == 0:
                     pre_fun._path_audio_(
-                        inp_path, save_root_ins, save_root_vocal, format0
+                        inp_path,
+                        save_root_ins,
+                        save_root_vocal,
+                        format0,
+                        is_hp3=is_hp3,
                     )
                 infos.append("%s->Success" % (os.path.basename(inp_path)))
                 yield "\n".join(infos)
@@ -80,7 +85,11 @@ def uvr(model_name, inp_root, save_root_vocal, paths, save_root_ins, agg, format
                 try:
                     if done == 0:
                         pre_fun._path_audio_(
-                            inp_path, save_root_ins, save_root_vocal, format0
+                            inp_path,
+                            save_root_ins,
+                            save_root_vocal,
+                            format0,
+                            is_hp3=is_hp3,
                         )
                     infos.append("%s->Success" % (os.path.basename(inp_path)))
                     yield "\n".join(infos)
@@ -89,20 +98,34 @@ def uvr(model_name, inp_root, save_root_vocal, paths, save_root_ins, agg, format
                         "%s->%s" % (os.path.basename(inp_path), traceback.format_exc())
                     )
                     yield "\n".join(infos)
+        yield "\n".join(infos)
     except:
         infos.append(traceback.format_exc())
         yield "\n".join(infos)
     finally:
+        # 清理資源
         try:
-            if model_name == "onnx_dereverb_By_FoxJoy":
-                del pre_fun.pred.model
-                del pre_fun.pred.model_
-            else:
-                del pre_fun.model
-                del pre_fun
+            if pre_fun is not None:
+                if model_name == "onnx_dereverb_By_FoxJoy":
+                    try:
+                        del pre_fun.pred.model
+                        del pre_fun.pred.model_
+                    except:
+                        pass
+                else:
+                    try:
+                        del pre_fun.model
+                    except:
+                        pass
+                try:
+                    del pre_fun
+                except:
+                    pass
         except:
-            traceback.print_exc()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            logger.info("Executed torch.cuda.empty_cache()")
-    yield "\n".join(infos)
+            pass
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                logger.info("Executed torch.cuda.empty_cache()")
+        except:
+            pass

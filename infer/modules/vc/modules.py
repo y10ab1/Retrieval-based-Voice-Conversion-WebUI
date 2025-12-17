@@ -100,7 +100,12 @@ class VC:
         person = f'{os.getenv("weight_root")}/{sid}'
         logger.info(f"Loading: {person}")
 
-        self.cpt = torch.load(person, map_location="cpu")
+        # PyTorch 2.6+ 需要明確設置 weights_only=False 來加載包含自定義類的模型
+        try:
+            self.cpt = torch.load(person, map_location="cpu", weights_only=False)
+        except TypeError:
+            # 舊版 PyTorch 不支援 weights_only 參數
+            self.cpt = torch.load(person, map_location="cpu")
         self.tgt_sr = self.cpt["config"][-1]
         self.cpt["config"][-3] = self.cpt["weight"]["emb_g.weight"].shape[0]  # n_spk
         self.if_f0 = self.cpt.get("f0", 1)

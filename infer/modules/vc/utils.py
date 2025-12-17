@@ -1,4 +1,5 @@
 import os
+import torch
 
 from fairseq import checkpoint_utils
 
@@ -20,6 +21,20 @@ def get_index_path_from_model(sid):
 
 
 def load_hubert(config):
+    # 為 PyTorch 2.6+ 添加 fairseq 相關的安全全局類
+    # 這允許加載包含 fairseq 自定義類的模型文件
+    try:
+        # PyTorch 2.6+ 需要明確允許 fairseq 的類
+        import fairseq.data.dictionary
+        import fairseq.models.hubert.hubert
+        torch.serialization.add_safe_globals([
+            fairseq.data.dictionary.Dictionary,
+            fairseq.models.hubert.hubert.HubertModel,
+        ])
+    except (AttributeError, ImportError):
+        # 舊版 PyTorch 不需要這個設置
+        pass
+    
     models, _, _ = checkpoint_utils.load_model_ensemble_and_task(
         ["assets/hubert/hubert_base.pt"],
         suffix="",

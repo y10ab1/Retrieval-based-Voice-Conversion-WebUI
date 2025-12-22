@@ -1,6 +1,7 @@
 import os
 import sys
 from dotenv import load_dotenv
+import uuid
 
 # 設定路徑
 now_dir = os.getcwd()
@@ -22,6 +23,8 @@ import gradio as gr
 import logging
 import shutil
 import torch
+import time
+import subprocess
 
 # 初始化配置
 logging.basicConfig(level=logging.INFO)
@@ -47,6 +50,11 @@ def get_uvr_models():
     models = [f.replace(".pth", "") for f in os.listdir(weight_uvr5_root) if f.endswith(".pth") or "onnx" in f]
     return sorted(models)
 
+# 用於傳遞路徑給 uvr 函式的物件
+class FileObj:
+    def __init__(self, path):
+        self.name = path
+
 # 核心一鍵轉換邏輯
 def one_click_pipeline(
     model_name, 
@@ -56,65 +64,65 @@ def one_click_pipeline(
     f0_method, 
     index_rate, 
     vocal_volume, 
-    inst_volume
+    inst_volume,
+    progress=gr.Progress()
 ):
+    # 為每個請求建立唯一的暫存子資料夾，避免多人使用時互相覆蓋
+    session_id = str(uuid.uuid4())[:8]
+    temp_dir = os.path.join(now_dir, "TEMP_ONECLICK", session_id)
+    
     try:
         if not model_name:
-            yield "請選擇 RVC 聲音模型", None, None, None
-            return
+            return "❌ 請選擇 RVC 聲音模型", None, None, None
         if not input_song:
-            yield "請上傳歌曲", None, None, None
-            return
+            return "❌ 請上傳歌曲", None, None, None
 
-        temp_dir = os.path.join(now_dir, "TEMP_ONECILCK")
-        # 清理舊的暫存檔案，確保每次都是乾淨的
-        if os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir)
         os.makedirs(temp_dir, exist_ok=True)
         
         # 1. 人聲分離 (UVR5)
-        yield "正在進行人聲分離 (UVR5)...", None, None, None
-        
-        # 建立一個相容的物件來傳遞路徑給 uvr 函式，因為 uvr 預期 paths 是 gr.File 物件列表
-        class FileObj:
-            def __init__(self, path):
-                self.name = path
+        progress(0.1, desc="正在進行人聲分離 (UVR5)...")
+        logger.info(f"[{session_id}] Step 1: Starting UVR5 vocal separation...")
         
         # uvr(model_choose, dir_wav_input, opt_vocal_root, wav_inputs, opt_ins_root, agg, format0)
-        uvr_res_generator = uvr(uvr_model, "", temp_dir, [FileObj(input_song)], temp_dir, 10, "wav")
-        for res in uvr_res_generator:
-            logger.info(f"UVR progress: {res}")
+        # 使用 list() 消耗 generator
+        uvr_results = list(uvr(uvr_model, "", temp_dir, [FileObj(input_song)], temp_dir, 10, "wav"))
+        uvr_result = uvr_results[-1] if uvr_results else "Success"
+        
+        logger.info(f"[{session_id}] UVR completed: {uvr_result}")
         
         # 尋找分離後的檔案
         vocal_path = ""
         inst_path = ""
-        # UVR5 輸出的檔名通常包含模型名稱和原始檔名，我們找最新產生的
-        files = sorted([os.path.join(temp_dir, f) for f in os.listdir(temp_dir)], key=os.path.getmtime, reverse=True)
+        files = os.listdir(temp_dir)
         
-        for f in files:
-            if "vocal" in f.lower() and not vocal_path: vocal_path = f
-            if "instrument" in f.lower() and not inst_path: inst_path = f
+        for f_name in files:
+            f = os.path.join(temp_dir, f_name)
+            if "vocal" in f_name.lower() and not vocal_path: vocal_path = f
+            if "instrument" in f_name.lower() and not inst_path: inst_path = f
             if vocal_path and inst_path: break
             
         if not vocal_path or not inst_path:
-            yield "人聲分離失敗，找不到輸出的人聲或伴奏檔案", None, None, None
-            return
+            # 嘗試更寬鬆的匹配
+            for f_name in files:
+                f = os.path.join(temp_dir, f_name)
+                if "(vocals)" in f_name or "_vocal" in f_name.lower(): vocal_path = f
+                if "(instrumental)" in f_name or "_instrum" in f_name.lower(): inst_path = f
+        
+        if not vocal_path or not inst_path:
+            return f"❌ 人聲分離失敗。現有檔案：{', '.join(files)}", None, None, None
 
         # 2. 聲轉聲 (RVC)
-        yield "人聲分離完成，正在進行 RVC 轉換...", vocal_path, inst_path, None
+        progress(0.5, desc="正在進行 RVC 轉換...")
+        logger.info(f"[{session_id}] Step 2: Starting RVC conversion...")
         
         # 加載模型
         vc.get_vc(model_name)
         
         # 執行轉換
-        # vc_single(sid, input_audio, f0_up_key, f0_file, f0_method, file_index, file_index2, index_rate, filter_radius, resample_sr, rms_mix_rate, protect)
-        # 注意：sid 在單人模型通常是 0
         info, converted_vocal_tuple = vc.vc_single(
             0, vocal_path, vc_transform, None, f0_method, "", "", index_rate, 3, 0, 0.25, 0.33
         )
         
-        # vc_single 返回的是 (info, (sampling_rate, audio_data)) 或者 (info, path)
-        # 在 WebUI 中通常返回 (info, (sr, data))，我們需要將其儲存為檔案
         if isinstance(converted_vocal_tuple, tuple):
             import scipy.io.wavfile as wavfile
             sr, data = converted_vocal_tuple
@@ -124,18 +132,17 @@ def one_click_pipeline(
             converted_vocal_path = converted_vocal_tuple
 
         if not converted_vocal_path or not os.path.exists(converted_vocal_path):
-            yield f"轉換失敗: {info}", vocal_path, inst_path, None
-            return
+            return f"❌ 轉換失敗: {info}", vocal_path, inst_path, None
 
         # 3. 混音 (Remix)
-        yield "轉換完成，正在進行最後混音...", vocal_path, inst_path, converted_vocal_path
+        progress(0.8, desc="正在進行最後混音...")
+        logger.info(f"[{session_id}] Step 3: Mixing...")
         
-        output_remix_path = os.path.join(temp_dir, f"final_remix_{os.path.basename(input_song)}")
-        if not output_remix_path.endswith(".wav"):
-            output_remix_path += ".wav"
+        clean_model_name = model_name.replace(".pth", "")
+        clean_song_name = os.path.splitext(os.path.basename(input_song))[0]
+        output_remix_filename = f"{clean_model_name}_{clean_song_name}_remix.wav"
+        output_remix_path = os.path.join(temp_dir, output_remix_filename)
             
-        # 使用 subprocess 執行 ffmpeg 混音，這比 os.system 更容易被中斷
-        import subprocess
         cmd = [
             'ffmpeg', '-y', 
             '-i', converted_vocal_path, 
@@ -145,19 +152,18 @@ def one_click_pipeline(
             output_remix_path
         ]
         
-        logger.info(f"Executing remix: {' '.join(cmd)}")
         subprocess.run(cmd, check=True)
+        progress(1.0, desc="完成！")
         
         if os.path.exists(output_remix_path):
-            yield "一鍵製作完成！", vocal_path, inst_path, output_remix_path
+            return "✅ 一鍵製作完成！", vocal_path, inst_path, output_remix_path
         else:
-            yield "混音失敗，請確認是否安裝 ffmpeg", vocal_path, inst_path, converted_vocal_path
+            return "❌ 混音失敗", vocal_path, inst_path, converted_vocal_path
 
     except Exception as e:
-        import traceback
-        err = traceback.format_exc()
-        logger.error(err)
-        yield f"發生錯誤: {str(e)}", None, None, None
+        logger.error(f"[{session_id}] Error: {str(e)}")
+        return f"❌ 發生錯誤: {str(e)}", None, None, None
+    # 這裡不刪除 temp_dir 方便使用者下載，但長期使用需注意磁碟空間
 
 # Gradio 介面
 with gr.Blocks(title="RVC 一鍵製作") as app:
@@ -166,7 +172,9 @@ with gr.Blocks(title="RVC 一鍵製作") as app:
     
     with gr.Row():
         with gr.Column():
-            model_dropdown = gr.Dropdown(label="1. 選擇 RVC 聲音模型", choices=get_models())
+            with gr.Row():
+                model_dropdown = gr.Dropdown(label="1. 選擇 RVC 聲音模型", choices=get_models())
+                refresh_button = gr.Button("🔄 刷新模型列表", variant="secondary")
             input_audio = gr.Audio(label="2. 上傳完整歌曲 (mp3/wav)", type="filepath")
             vc_transform = gr.Number(label="3. 變調 (半音, 升八度+12, 降八度-12)", value=0)
             
@@ -201,16 +209,25 @@ with gr.Blocks(title="RVC 一鍵製作") as app:
         outputs=[status_info, vocal_out, inst_out, final_out]
     )
 
+    def refresh_all_models():
+        return (
+            gr.update(choices=get_models()),
+            gr.update(choices=get_uvr_models())
+        )
+
+    refresh_button.click(
+        fn=refresh_all_models,
+        inputs=[],
+        outputs=[model_dropdown, uvr_dropdown]
+    )
+
 if __name__ == "__main__":
-    # 根據 config 自動設定端口
     port = config.listen_port + 1 if hasattr(config, 'listen_port') else 7866
     logger.info(f"Starting One-Click Infer on port {port}")
-    # 必須啟用隊列才能使用 generator (yield)
-    # 降低 concurrency_count 以利系統資源回收
-    app.queue(concurrency_count=10, max_size=20).launch(
+    # 啟用 queue 並限制並發數為 1 (GPU 一次處理一個任務)
+    app.queue(concurrency_count=1, max_size=20).launch(
         server_name="0.0.0.0", 
         server_port=port, 
         share=False,
         show_error=True
     )
-

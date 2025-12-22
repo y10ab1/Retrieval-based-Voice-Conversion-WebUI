@@ -1,6 +1,7 @@
 .DS_Store
 __pycache__
 /TEMP
+/TEMP_ONECILCK
 *.pyd
 .venv
 /opt
@@ -11,6 +12,7 @@ tools/flag.txt
 /pretrained
 /pretrained_v2
 /uvr5_weights
+/unused_weights
 hubert_base.pt
 rmvpe.onnx
 rmvpe.pt

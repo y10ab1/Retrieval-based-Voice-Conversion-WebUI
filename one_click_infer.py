@@ -1,5 +1,6 @@
 import os
 import sys
+import argparse
 from dotenv import load_dotenv
 import uuid
 
@@ -65,6 +66,7 @@ def one_click_pipeline(
     index_rate, 
     vocal_volume, 
     inst_volume,
+    output_format,
     progress=gr.Progress()
 ):
     # 為每個請求建立唯一的暫存子資料夾，避免多人使用時互相覆蓋
@@ -140,19 +142,38 @@ def one_click_pipeline(
         
         clean_model_name = model_name.replace(".pth", "")
         clean_song_name = os.path.splitext(os.path.basename(input_song))[0]
-        output_remix_filename = f"{clean_model_name}_{clean_song_name}_remix.wav"
+        output_remix_filename = f"{clean_model_name}_{clean_song_name}_remix.{output_format}"
         output_remix_path = os.path.join(temp_dir, output_remix_filename)
+        
+        # 為了確保 MP3 結尾不卡頓，先混音成暫存的 WAV 再轉檔
+        temp_mixed_wav = os.path.join(temp_dir, "temp_mixed.wav")
             
-        cmd = [
+        mix_cmd = [
             'ffmpeg', '-y', 
             '-i', converted_vocal_path, 
             '-i', inst_path, 
             '-filter_complex', f'[0:a]volume={vocal_volume}[v];[1:a]volume={inst_volume}[i];[v][i]amix=inputs=2:duration=longest:dropout_transition=0', 
             '-c:a', 'pcm_s16le', 
-            output_remix_path
+            temp_mixed_wav
         ]
         
-        subprocess.run(cmd, check=True)
+        subprocess.run(mix_cmd, check=True)
+
+        if output_format == "mp3":
+            # 將完整的 WAV 轉為 MP3，這樣索引表才會精準
+            convert_cmd = [
+                'ffmpeg', '-y', 
+                '-i', temp_mixed_wav, 
+                '-c:a', 'libmp3lame', '-q:a', '2', 
+                output_remix_path
+            ]
+            subprocess.run(convert_cmd, check=True)
+            # 刪除暫存的 WAV
+            if os.path.exists(temp_mixed_wav): os.remove(temp_mixed_wav)
+        else:
+            # 如果本來就是要 WAV，直接更名
+            os.rename(temp_mixed_wav, output_remix_path)
+        
         progress(1.0, desc="完成！")
         
         if os.path.exists(output_remix_path):
@@ -165,65 +186,79 @@ def one_click_pipeline(
         return f"❌ 發生錯誤: {str(e)}", None, None, None
     # 這裡不刪除 temp_dir 方便使用者下載，但長期使用需注意磁碟空間
 
-# Gradio 介面
-with gr.Blocks(title="RVC 一鍵製作") as app:
-    gr.Markdown("# 🎶 RVC 一鍵歌曲轉換工具")
-    gr.Markdown("這個介面將自動執行：人聲分離 ➡️ 聲轉聲 ➡️ 伴奏混音。")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="RVC One-Click Infer")
+    parser.add_argument("--port", type=int, help="Port to run the server on")
+    parser.add_argument("--format", type=str, default="mp3", choices=["mp3", "wav"], help="Default output format (mp3/wav)")
+    args = parser.parse_args()
     
-    with gr.Row():
-        with gr.Column():
-            with gr.Row():
-                model_dropdown = gr.Dropdown(label="1. 選擇 RVC 聲音模型", choices=get_models())
-                refresh_button = gr.Button("🔄 刷新模型列表", variant="secondary")
-            input_audio = gr.Audio(label="2. 上傳完整歌曲 (mp3/wav)", type="filepath")
-            vc_transform = gr.Number(label="3. 變調 (半音, 升八度+12, 降八度-12)", value=0)
-            
-            with gr.Accordion("進階設定 (可跳過)", open=False):
-                uvr_models = get_uvr_models()
-                default_uvr = "HP5-主旋律人声vocals+其他instrumentals"
-                if default_uvr not in uvr_models and uvr_models:
-                    default_uvr = uvr_models[0]
+    # 建立 Gradio 介面
+    with gr.Blocks(title="RVC 一鍵製作") as app:
+        gr.Markdown("# 🎶 RVC 一鍵歌曲轉換工具")
+        gr.Markdown("這個介面將自動執行：人聲分離 ➡️ 聲轉聲 ➡️ 伴奏混音。")
+        
+        with gr.Row():
+            with gr.Column():
+                with gr.Row():
+                    model_dropdown = gr.Dropdown(label="1. 選擇 RVC 聲音模型", choices=get_models())
+                    refresh_button = gr.Button("🔄 刷新模型列表", variant="secondary")
+                input_audio = gr.Audio(label="2. 上傳完整歌曲 (mp3/wav)", type="filepath")
+                vc_transform = gr.Number(label="3. 變調 (半音, 升八度+12, 降八度-12)", value=0)
                 
-                uvr_dropdown = gr.Dropdown(
-                    label="人聲分離模型 (UVR5)", 
-                    choices=uvr_models, 
-                    value=default_uvr
-                )
-                f0_method = gr.Radio(label="音高提取算法 (推薦 rmvpe)", choices=["pm", "harvest", "crepe", "rmvpe"], value="rmvpe")
-                index_rate = gr.Slider(label="檢索佔比 (Index Rate)", minimum=0, maximum=1, value=0.75)
-                vocal_vol = gr.Slider(label="成品人聲音量", minimum=0, maximum=3, step=0.1, value=1.5)
-                inst_vol = gr.Slider(label="成品伴奏音量", minimum=0, maximum=3, step=0.1, value=1.0)
-            
-            btn = gr.Button("🚀 開始一鍵轉換", variant="primary")
-            
-        with gr.Column():
-            status_info = gr.Textbox(label="目前狀態", interactive=False)
-            with gr.Row():
-                vocal_out = gr.Audio(label="分離後的人聲 (原聲)")
-                inst_out = gr.Audio(label="分離後的伴奏")
-            final_out = gr.Audio(label="✨ 最終成品 (轉換人聲 + 原伴奏)")
+                with gr.Accordion("進階設定 (可跳過)", open=False):
+                    uvr_models = get_uvr_models()
+                    default_uvr = "HP5-主旋律人声vocals+其他instrumentals"
+                    if default_uvr not in uvr_models and uvr_models:
+                        default_uvr = uvr_models[0]
+                    
+                    uvr_dropdown = gr.Dropdown(
+                        label="人聲分離模型 (UVR5)", 
+                        choices=uvr_models, 
+                        value=default_uvr
+                    )
+                    f0_method = gr.Radio(label="音高提取算法 (推薦 rmvpe)", choices=["pm", "harvest", "crepe", "rmvpe"], value="rmvpe")
+                    index_rate = gr.Slider(label="檢索佔比 (Index Rate)", minimum=0, maximum=1, value=0.75)
+                    vocal_vol = gr.Slider(label="成品人聲音量", minimum=0, maximum=3, step=0.1, value=1.5)
+                    inst_vol = gr.Slider(label="成品伴奏音量", minimum=0, maximum=3, step=0.1, value=1.0)
+                    # 使用來自命令列參數的預設值
+                    output_format_component = gr.Radio(label="輸出檔案格式 (串流建議 mp3)", choices=["mp3", "wav"], value=args.format)
+                
+                btn = gr.Button("🚀 開始一鍵轉換", variant="primary")
+                
+            with gr.Column():
+                status_info = gr.Textbox(label="目前狀態", interactive=False)
+                with gr.Row():
+                    vocal_out = gr.Audio(label="分離後的人聲 (原聲)")
+                    inst_out = gr.Audio(label="分離後的伴奏")
+                final_out = gr.Audio(label="✨ 最終成品 (轉換人聲 + 原伴奏)")
 
-    btn.click(
-        fn=one_click_pipeline,
-        inputs=[model_dropdown, input_audio, vc_transform, uvr_dropdown, f0_method, index_rate, vocal_vol, inst_vol],
-        outputs=[status_info, vocal_out, inst_out, final_out]
-    )
-
-    def refresh_all_models():
-        return (
-            gr.update(choices=get_models()),
-            gr.update(choices=get_uvr_models())
+        btn.click(
+            fn=one_click_pipeline,
+            inputs=[model_dropdown, input_audio, vc_transform, uvr_dropdown, f0_method, index_rate, vocal_vol, inst_vol, output_format_component],
+            outputs=[status_info, vocal_out, inst_out, final_out]
         )
 
-    refresh_button.click(
-        fn=refresh_all_models,
-        inputs=[],
-        outputs=[model_dropdown, uvr_dropdown]
-    )
+        def refresh_all_models():
+            return (
+                gr.update(choices=get_models()),
+                gr.update(choices=get_uvr_models())
+            )
 
-if __name__ == "__main__":
-    port = config.listen_port + 1 if hasattr(config, 'listen_port') else 7866
-    logger.info(f"Starting One-Click Infer on port {port}")
+        refresh_button.click(
+            fn=refresh_all_models,
+            inputs=[],
+            outputs=[model_dropdown, uvr_dropdown]
+        )
+
+    # 優先順序：命令行參數 > 環境變量 > 7867
+    if args.port:
+        port = args.port
+    elif "GRADIO_SERVER_PORT" in os.environ:
+        port = int(os.environ.get("GRADIO_SERVER_PORT"))
+    else:
+        port = 7867
+        
+    logger.info(f"Starting One-Click Infer on port {port} with default format {args.format}")
     # 啟用 queue 並限制並發數為 1 (GPU 一次處理一個任務)
     app.queue(concurrency_count=1, max_size=20).launch(
         server_name="0.0.0.0", 

@@ -45,6 +45,39 @@ def get_models():
     models = [f for f in os.listdir(weight_root) if f.endswith(".pth")]
     return sorted(models)
 
+def find_index(model_name):
+    # 子目錄名可能只是模型名的前綴（如 inori_gstudio_v02 對 inori_gstudio_v02_e1000_s26000），取最長匹配
+    stem = os.path.splitext(model_name)[0]
+    candidates = []
+    for root in [index_root, os.getenv("outside_index_root")]:
+        if not root or not os.path.isdir(root):
+            continue
+        for dirpath, _, files in os.walk(root):
+            for name in files:
+                if name.endswith(".index") and "trained" not in name:
+                    candidates.append(os.path.join(dirpath, name))
+    for path in candidates:
+        if stem in path:
+            return path
+    best, best_len = "", 0
+    for path in candidates:
+        parent = os.path.basename(os.path.dirname(path))
+        if parent and stem.startswith(parent) and len(parent) > best_len:
+            best, best_len = path, len(parent)
+    return best
+
+def resolve_index(model_name):
+    # 上游讀取 index 失敗時會靜默降級，這裡先驗證，回傳 (路徑, 狀態說明)
+    path = find_index(model_name)
+    if not path:
+        return "", "⚠ 未找到 index，檢索未啟用"
+    try:
+        import faiss
+        ntotal = faiss.read_index(path).ntotal
+        return path, f"✅ 檢索啟用：{os.path.basename(path)}（{ntotal} 筆特徵）"
+    except Exception:
+        return "", f"⚠ index 檔損壞，檢索未啟用：{path}"
+
 def get_uvr_models():
     if not os.path.exists(weight_uvr5_root):
         return []
@@ -120,9 +153,12 @@ def one_click_pipeline(
         # 加載模型
         vc.get_vc(model_name)
         
+        file_index, index_note = resolve_index(model_name)
+        logger.info(f"[{session_id}] {index_note}")
+        
         # 執行轉換
         info, converted_vocal_tuple = vc.vc_single(
-            0, vocal_path, vc_transform, None, f0_method, "", "", index_rate, 3, 0, 0.25, 0.33
+            0, vocal_path, vc_transform, None, f0_method, file_index, "", index_rate, 3, 0, 0.25, 0.33
         )
         
         if isinstance(converted_vocal_tuple, tuple):
@@ -177,7 +213,7 @@ def one_click_pipeline(
         progress(1.0, desc="完成！")
         
         if os.path.exists(output_remix_path):
-            return "✅ 一鍵製作完成！", vocal_path, inst_path, output_remix_path
+            return f"✅ 一鍵製作完成！\n{index_note}", vocal_path, inst_path, output_remix_path
         else:
             return "❌ 混音失敗", vocal_path, inst_path, converted_vocal_path
 
